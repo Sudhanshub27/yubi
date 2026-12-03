@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11.9"
+          cache: pip
+      - name: Install pinned dependencies
+        run: pip install -r requirements.txt
+      - name: Run invariant test suite
+        run: PYTHONPATH=src pytest -q
+      - name: Run CLI end-to-end on sample data
+        run: PYTHONPATH=src python -m bondengine --input data/sample/bonds.csv
+
