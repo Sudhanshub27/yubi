@@ -11,10 +11,13 @@ from bondengine.batch import (
     load_portfolio_csv,
     price_batch,
     price_batch_matrices,
+    yield_batch,
+    yield_batch_matrices,
 )
 from bondengine.daycount import day_count_days
-from bondengine.errors import ValidationError
+from bondengine.errors import ConvergenceError, ValidationError
 from bondengine.pricing import price_from_yield
+from bondengine.solver import yield_from_price
 from bondengine.types import Bond, DayCount, Settlement
 
 
@@ -293,4 +296,99 @@ def test_I11_I12_I13_batch_property(n: int, data: st.DataObject):
         s_res = price_batch([b], [s])
         assert res.dirty_price[i] == s_res.dirty_price[0]
         assert res.clean_price[i] == s_res.clean_price[0]
+
+
+def test_I08_I11_I13_yield_batch_round_trip_and_invariance():
+    bonds, settlements = _sample_portfolio()
+    priced = price_batch(bonds, settlements)
+
+    # Round-trip from batch clean prices (tol 1e-8 per INVARIANTS I08 fast path)
+    y_solved_1 = yield_batch(bonds, settlements, priced.clean_price)
+    y_solved_2 = yield_batch(bonds, settlements, priced.clean_price)
+    y_true = np.array([float(s.market_yield) for s in settlements], dtype=np.float64)
+
+    assert np.all(np.abs(y_solved_1 - y_true) <= 1e-8)
+    # I11 bit-identical repeat runs
+    assert np.array_equal(y_solved_1, y_solved_2)
+
+    # I13 scalar equivalence & order independence (bit-identical)
+    for i, (b, s) in enumerate(zip(bonds, settlements)):
+        y_single = yield_batch([b], [Settlement(s.settlement_date, clean_price=Decimal(str(priced.clean_price[i])))])
+        assert y_solved_1[i] == y_single[0]
+
+    perm = [5, 0, 6, 2, 4, 1, 3]
+    y_perm = yield_batch([bonds[i] for i in perm], [settlements[i] for i in perm], priced.clean_price[perm])
+    assert np.array_equal(y_perm, y_solved_1[perm])
+
+    # Price-is-dirty mode
+    y_dirty = yield_batch(bonds, settlements, priced.dirty_price, price_is_dirty=True)
+    assert np.all(np.abs(y_dirty - y_true) <= 1e-8)
+
+
+def test_I08_I12_yield_batch_vs_decimal_oracle_1000_bonds():
+    rng = np.random.default_rng(20261204)
+    n_bonds = 1_000
+    freqs = np.array([1, 2, 4, 12], dtype=np.int64)
+    convs = list(DayCount)
+    base_ord = date(2008, 1, 1).toordinal()
+
+    bonds: list[Bond] = []
+    settlements: list[Settlement] = []
+    for i in range(n_bonds):
+        iss = date.fromordinal(int(base_ord + rng.integers(0, 365 * 15)))
+        span = int(rng.integers(45, 365 * 12))
+        mat = iss + timedelta(days=span)
+        stl = iss + timedelta(days=int(span * rng.uniform(0.0, 0.90)))
+        if stl >= mat:
+            stl = mat - timedelta(days=1)
+        freq = int(freqs[int(rng.integers(0, len(freqs)))])
+        dc = convs[int(rng.integers(0, len(convs)))]
+        if day_count_days(stl, mat, dc) <= 0:
+            stl = iss
+        rate = Decimal("0") if rng.random() < 0.1 else Decimal(str(round(float(rng.uniform(0.01, 0.15)), 4)))
+        yld = Decimal(str(round(float(rng.uniform(-0.30, 0.40)), 4)))
+        if yld <= -freq:
+            yld = Decimal(str(-freq + 0.05))
+        bonds.append(
+            Bond(
+                bond_id=f"YB{i:04d}",
+                face=Decimal("100"),
+                coupon_rate=rate,
+                frequency=freq,
+                day_count=dc,
+                issue_date=iss,
+                maturity_date=mat,
+            )
+        )
+        settlements.append(Settlement(stl, yld))
+
+    priced = price_batch(bonds, settlements)
+    y_batch = yield_batch(bonds, settlements, priced.clean_price)
+    y_true = np.array([float(s.market_yield) for s in settlements], dtype=np.float64)
+    assert np.max(np.abs(y_batch - y_true)) <= 1e-8
+
+    # Spot-check parity against Decimal solver on first 50 bonds
+    for i in range(50):
+        y_ref = float(yield_from_price(bonds[i], settlements[i], Decimal(str(priced.clean_price[i]))))
+        assert abs(y_batch[i] - y_ref) <= 1e-8
+
+
+def test_I14_I15_yield_batch_errors():
+    empty = yield_batch([], [], np.empty(0, dtype=np.float64))
+    assert empty.shape == (0,)
+
+    bonds, settlements = load_portfolio_csv("data/sample/bonds.csv")
+    with pytest.raises(ValidationError):
+        yield_batch(bonds, settlements, np.array([98.0, 0.0, 92.0, 99.0]))
+    with pytest.raises(ValidationError):
+        yield_batch(bonds, settlements, np.array([98.0, np.nan, 92.0, 99.0]))
+    with pytest.raises(ConvergenceError):
+        yield_batch_matrices(
+            cf_amounts=np.array([[100.0]]),
+            cf_times=np.array([[1.0]]),
+            cf_mask=np.array([[True]]),
+            target_dirty=np.array([90.0]),
+            frequencies=np.array([2.0]),
+            max_iter=1,
+        )
 

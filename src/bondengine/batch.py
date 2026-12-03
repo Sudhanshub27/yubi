@@ -9,7 +9,7 @@ from typing import Sequence
 import numpy as np
 from numpy.typing import NDArray
 
-from bondengine.errors import ScheduleError, ValidationError
+from bondengine.errors import ConvergenceError, ScheduleError, ValidationError
 from bondengine.pricing import round_output
 from bondengine.types import Bond, DayCount, Settlement
 
@@ -360,7 +360,7 @@ def _odd_last_weights_vec(
     return accrued_w, total_w
 
 
-def price_batch_arrays(
+def _prepare_cashflow_matrices(
     face: NDArray[np.float64],
     coupon_rate: NDArray[np.float64],
     frequency: NDArray[np.int64],
@@ -374,7 +374,6 @@ def price_batch_arrays(
     sy: NDArray[np.int64],
     sm: NDArray[np.int64],
     sd: NDArray[np.int64],
-    yields: NDArray[np.float64],
     has_first: NDArray[np.bool_] | None = None,
     fy: NDArray[np.int64] | None = None,
     fm: NDArray[np.int64] | None = None,
@@ -384,13 +383,9 @@ def price_batch_arrays(
     lm: NDArray[np.int64] | None = None,
     ld: NDArray[np.int64] | None = None,
     eom_override: NDArray[np.int8] | None = None,
-) -> BatchPricingResult:
-    """Vectorized float64 schedule construction and pricing from columnar NumPy arrays."""
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.bool_], NDArray[np.float64], NDArray[np.float64]]:
+    """Build padded/masked (N, M) cash-flow matrices, frequencies, and accrued interest."""
     n = face.shape[0]
-    if n == 0:
-        empty = np.empty(0, dtype=np.float64)
-        return BatchPricingResult(empty, empty, empty, empty, empty, empty)
-
     if has_first is None:
         has_first = np.zeros(n, dtype=np.bool_)
         fy = np.zeros(n, dtype=np.int64)
@@ -413,8 +408,6 @@ def price_batch_arrays(
         raise ValidationError("All coupon_rate values must be finite and >= 0")
     if not np.all(np.isin(frequency, (1, 2, 4, 12))):
         raise ValidationError("All frequencies must be in {1, 2, 4, 12}")
-    if not (np.all(np.isfinite(yields)) and np.all(yields > -frequency)):
-        raise ValidationError("All yields must be finite and > -frequency")
 
     issue_ord = _ordinal_vec(iy, im, id_)
     mat_ord = _ordinal_vec(my, mm, md)
@@ -579,8 +572,233 @@ def price_batch_arrays(
     cf_times = np.where(cf_mask, cf_times, 0.0)
 
     accrued = np.where((coupon_rate == 0.0) | (accrued_w == 0.0), 0.0, reg_coupon * accrued_w)
+    return cf_amounts, cf_times, cf_mask, freq_f, accrued
 
-    return price_batch_matrices(cf_amounts, cf_times, cf_mask, yields, freq_f, accrued)
+
+def price_batch_arrays(
+    face: NDArray[np.float64],
+    coupon_rate: NDArray[np.float64],
+    frequency: NDArray[np.int64],
+    conv_code: NDArray[np.int64],
+    iy: NDArray[np.int64],
+    im: NDArray[np.int64],
+    id_: NDArray[np.int64],
+    my: NDArray[np.int64],
+    mm: NDArray[np.int64],
+    md: NDArray[np.int64],
+    sy: NDArray[np.int64],
+    sm: NDArray[np.int64],
+    sd: NDArray[np.int64],
+    yields: NDArray[np.float64],
+    has_first: NDArray[np.bool_] | None = None,
+    fy: NDArray[np.int64] | None = None,
+    fm: NDArray[np.int64] | None = None,
+    fd: NDArray[np.int64] | None = None,
+    has_last: NDArray[np.bool_] | None = None,
+    ly: NDArray[np.int64] | None = None,
+    lm: NDArray[np.int64] | None = None,
+    ld: NDArray[np.int64] | None = None,
+    eom_override: NDArray[np.int8] | None = None,
+) -> BatchPricingResult:
+    """Vectorized float64 schedule construction and pricing from columnar NumPy arrays."""
+    if face.shape[0] == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return BatchPricingResult(empty, empty, empty, empty, empty, empty)
+
+    yields_arr = np.asarray(yields, dtype=np.float64)
+    if not (np.all(np.isfinite(yields_arr)) and np.all(yields_arr > -frequency)):
+        raise ValidationError("All yields must be finite and > -frequency")
+
+    cf_amounts, cf_times, cf_mask, freq_f, accrued = _prepare_cashflow_matrices(
+        face, coupon_rate, frequency, conv_code,
+        iy, im, id_, my, mm, md, sy, sm, sd,
+        has_first, fy, fm, fd, has_last, ly, lm, ld, eom_override,
+    )
+    return price_batch_matrices(cf_amounts, cf_times, cf_mask, yields_arr, freq_f, accrued)
+
+
+def yield_batch_matrices(
+    cf_amounts: NDArray[np.float64],
+    cf_times: NDArray[np.float64],
+    cf_mask: NDArray[np.bool_],
+    target_dirty: NDArray[np.float64],
+    frequencies: NDArray[np.float64],
+    *,
+    tol: float = 1e-12,
+    max_iter: int = 100,
+) -> NDArray[np.float64]:
+    """Vectorized float64 safeguarded Newton-bisection yield solver on (N, M) matrices."""
+    cf_amounts = np.asarray(cf_amounts, dtype=np.float64)
+    cf_times = np.asarray(cf_times, dtype=np.float64)
+    cf_mask = np.asarray(cf_mask, dtype=np.bool_)
+    target_dirty = np.asarray(target_dirty, dtype=np.float64)
+    frequencies = np.asarray(frequencies, dtype=np.float64)
+
+    if cf_amounts.ndim != 2 or cf_times.shape != cf_amounts.shape or cf_mask.shape != cf_amounts.shape:
+        raise ValidationError("cf_amounts, cf_times, and cf_mask must share 2D shape (N, M)")
+    n_bonds = cf_amounts.shape[0]
+    if target_dirty.shape != (n_bonds,) or frequencies.shape != (n_bonds,):
+        raise ValidationError("target_dirty and frequencies must have shape (N,)")
+    if tol <= 0.0 or not np.isfinite(tol):
+        raise ValidationError(f"tol must be finite and > 0, got {tol!r}")
+    if isinstance(max_iter, bool) or not isinstance(max_iter, int) or max_iter <= 0:
+        raise ValidationError(f"max_iter must be a positive int, got {max_iter!r}")
+    if n_bonds == 0:
+        return np.empty(0, dtype=np.float64)
+
+    if not (
+        np.all(np.isfinite(target_dirty))
+        and np.all(target_dirty > 0.0)
+        and np.all(np.isfinite(frequencies))
+        and np.all(np.isin(frequencies, (1.0, 2.0, 4.0, 12.0)))
+        and np.all(np.any(cf_mask, axis=1))
+    ):
+        raise ValidationError("Invalid target_dirty, frequency, or empty cash-flow mask in yield_batch_matrices")
+
+    safe_amounts = np.where(cf_mask, cf_amounts, 0.0)
+    safe_times = np.where(cf_mask, cf_times, 0.0)
+    if not np.all(np.max(safe_times, axis=1) > 0.0):
+        raise ConvergenceError("Bond has zero remaining day-count duration; yield is undefined")
+
+    def _eval_f_df(y_vec: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        r = y_vec / frequencies
+        one_plus_r = 1.0 + r
+        pv = np.where(cf_mask, safe_amounts * np.exp(-safe_times * np.log1p(r)[:, None]), 0.0)
+        f_val = _row_sum(pv) - target_dirty
+        df_val = -_row_sum(safe_times * pv) / (frequencies * one_plus_r)
+        return f_val, df_val
+
+    sum_cf = _row_sum(safe_amounts)
+    weighted_t = _row_sum(safe_amounts * safe_times) / sum_cf
+    y0 = frequencies * ((sum_cf / target_dirty) ** (1.0 / weighted_t) - 1.0)
+    y0 = np.maximum(y0, -frequencies * 0.9999)
+
+    f0, _ = _eval_f_df(y0)
+    y = y0.copy()
+    done = f0 == 0.0
+
+    lo = np.zeros(n_bonds, dtype=np.float64)
+    hi = np.zeros(n_bonds, dtype=np.float64)
+
+    need_hi = (~done) & (f0 > 0.0)
+    if np.any(need_hi):
+        lo = np.where(need_hi, y0, lo)
+        step_hi = np.maximum(np.abs(y0), 0.25)
+        hi = np.where(need_hi, lo + step_hi, hi)
+        for _ in range(128):
+            if not np.any(need_hi):
+                break
+            f_hi, _ = _eval_f_df(np.where(need_hi, hi, 0.0))
+            exact = need_hi & (f_hi == 0.0)
+            y = np.where(exact, hi, y)
+            done = done | exact
+            still = need_hi & (f_hi > 0.0)
+            lo = np.where(still, hi, lo)
+            step_hi = np.where(still, step_hi * 2.0, step_hi)
+            hi = np.where(still, lo + step_hi, hi)
+            need_hi = still
+        if np.any(need_hi):
+            raise ConvergenceError("Failed to bracket upper yield bound in yield_batch")
+
+    need_lo = (~done) & (f0 < 0.0)
+    if np.any(need_lo):
+        hi = np.where(need_lo, y0, hi)
+        dist = np.where(need_lo, y0 + frequencies, 1.0)
+        for _ in range(128):
+            if not np.any(need_lo):
+                break
+            dist = np.where(need_lo, dist * 0.25, dist)
+            cand_lo = -frequencies + dist
+            if np.any(need_lo & (cand_lo <= -frequencies)):
+                raise ConvergenceError("Target price exceeds representable yield lower bound in yield_batch")
+            f_lo, _ = _eval_f_df(np.where(need_lo, cand_lo, 0.0))
+            exact = need_lo & (f_lo == 0.0)
+            y = np.where(exact, cand_lo, y)
+            done = done | exact
+            still = need_lo & (f_lo < 0.0)
+            hi = np.where(still, cand_lo, hi)
+            lo = np.where(need_lo & (~still) & (~exact), cand_lo, lo)
+            need_lo = still
+        if np.any(need_lo):
+            raise ConvergenceError("Failed to bracket lower yield bound in yield_batch")
+
+    y_cur = np.where(done, y, 0.5 * (lo + hi))
+    prev_step = hi - lo
+    cur_step = prev_step.copy()
+
+    for _ in range(max_iter):
+        if np.all(done):
+            break
+        scale = np.maximum(1.0, np.abs(y_cur))
+        done = done | ((~done) & (np.abs(hi - lo) <= tol * scale))
+        if np.all(done):
+            break
+
+        f_val, df_val = _eval_f_df(np.where(done, 0.0, y_cur))
+        done = done | ((~done) & (f_val == 0.0))
+        active = ~done
+        if not np.any(active):
+            break
+
+        lo = np.where(active & (f_val > 0.0), y_cur, lo)
+        hi = np.where(active & (f_val < 0.0), y_cur, hi)
+
+        safe_df = np.where(df_val != 0.0, df_val, 1.0)
+        y_newt = y_cur - f_val / safe_df
+        newton_ok = (
+            active
+            & (df_val != 0.0)
+            & (y_newt > lo)
+            & (y_newt < hi)
+            & (np.abs(2.0 * f_val) <= np.abs(prev_step * df_val))
+        )
+        y_next = np.where(newton_ok, y_newt, 0.5 * (lo + hi))
+        next_step = np.where(newton_ok, np.abs(y_newt - y_cur), 0.5 * (hi - lo))
+        step_conv = newton_ok & (next_step <= tol * np.maximum(1.0, np.abs(y_next)))
+
+        y_cur = np.where(active, y_next, y_cur)
+        done = done | step_conv
+        prev_step = np.where(active, cur_step, prev_step)
+        cur_step = np.where(active, next_step, cur_step)
+
+    if not np.all(done):
+        raise ConvergenceError(f"yield_batch did not converge within {max_iter} iterations")
+    return y_cur
+
+
+def _extract_bond_arrays(
+    bonds: Sequence[Bond],
+    settlements: Sequence[Settlement],
+) -> dict[str, NDArray]:
+    n = len(bonds)
+    return {
+        "face": np.fromiter((float(b.face) for b in bonds), dtype=np.float64, count=n),
+        "coupon_rate": np.fromiter((float(b.coupon_rate) for b in bonds), dtype=np.float64, count=n),
+        "frequency": np.fromiter((b.frequency for b in bonds), dtype=np.int64, count=n),
+        "conv_code": np.fromiter((_CONV_TO_CODE[b.day_count] for b in bonds), dtype=np.int64, count=n),
+        "iy": np.fromiter((b.issue_date.year for b in bonds), dtype=np.int64, count=n),
+        "im": np.fromiter((b.issue_date.month for b in bonds), dtype=np.int64, count=n),
+        "id_": np.fromiter((b.issue_date.day for b in bonds), dtype=np.int64, count=n),
+        "my": np.fromiter((b.maturity_date.year for b in bonds), dtype=np.int64, count=n),
+        "mm": np.fromiter((b.maturity_date.month for b in bonds), dtype=np.int64, count=n),
+        "md": np.fromiter((b.maturity_date.day for b in bonds), dtype=np.int64, count=n),
+        "sy": np.fromiter((s.settlement_date.year for s in settlements), dtype=np.int64, count=n),
+        "sm": np.fromiter((s.settlement_date.month for s in settlements), dtype=np.int64, count=n),
+        "sd": np.fromiter((s.settlement_date.day for s in settlements), dtype=np.int64, count=n),
+        "has_first": np.fromiter((b.first_coupon_date is not None for b in bonds), dtype=np.bool_, count=n),
+        "fy": np.fromiter((b.first_coupon_date.year if b.first_coupon_date else 0 for b in bonds), dtype=np.int64, count=n),
+        "fm": np.fromiter((b.first_coupon_date.month if b.first_coupon_date else 1 for b in bonds), dtype=np.int64, count=n),
+        "fd": np.fromiter((b.first_coupon_date.day if b.first_coupon_date else 1 for b in bonds), dtype=np.int64, count=n),
+        "has_last": np.fromiter((b.last_coupon_date is not None for b in bonds), dtype=np.bool_, count=n),
+        "ly": np.fromiter((b.last_coupon_date.year if b.last_coupon_date else 0 for b in bonds), dtype=np.int64, count=n),
+        "lm": np.fromiter((b.last_coupon_date.month if b.last_coupon_date else 1 for b in bonds), dtype=np.int64, count=n),
+        "ld": np.fromiter((b.last_coupon_date.day if b.last_coupon_date else 1 for b in bonds), dtype=np.int64, count=n),
+        "eom_override": np.fromiter(
+            (-1 if b.end_of_month is None else (1 if b.end_of_month else 0) for b in bonds),
+            dtype=np.int8,
+            count=n,
+        ),
+    }
 
 
 def price_batch(
@@ -598,23 +816,6 @@ def price_batch(
         empty = np.empty(0, dtype=np.float64)
         return BatchPricingResult(empty, empty, empty, empty, empty, empty)
 
-    face = np.fromiter((float(b.face) for b in bonds), dtype=np.float64, count=n)
-    coupon_rate = np.fromiter((float(b.coupon_rate) for b in bonds), dtype=np.float64, count=n)
-    frequency = np.fromiter((b.frequency for b in bonds), dtype=np.int64, count=n)
-    conv_code = np.fromiter((_CONV_TO_CODE[b.day_count] for b in bonds), dtype=np.int64, count=n)
-
-    iy = np.fromiter((b.issue_date.year for b in bonds), dtype=np.int64, count=n)
-    im = np.fromiter((b.issue_date.month for b in bonds), dtype=np.int64, count=n)
-    id_ = np.fromiter((b.issue_date.day for b in bonds), dtype=np.int64, count=n)
-
-    my = np.fromiter((b.maturity_date.year for b in bonds), dtype=np.int64, count=n)
-    mm = np.fromiter((b.maturity_date.month for b in bonds), dtype=np.int64, count=n)
-    md = np.fromiter((b.maturity_date.day for b in bonds), dtype=np.int64, count=n)
-
-    sy = np.fromiter((s.settlement_date.year for s in settlements), dtype=np.int64, count=n)
-    sm = np.fromiter((s.settlement_date.month for s in settlements), dtype=np.int64, count=n)
-    sd = np.fromiter((s.settlement_date.day for s in settlements), dtype=np.int64, count=n)
-
     if yields is None:
         if any(s.market_yield is None for s in settlements):
             raise ValidationError("Every Settlement must have market_yield when yields is omitted")
@@ -622,47 +823,71 @@ def price_batch(
     else:
         yield_arr = np.asarray(yields, dtype=np.float64)
 
-    has_first = np.fromiter((b.first_coupon_date is not None for b in bonds), dtype=np.bool_, count=n)
-    fy = np.fromiter((b.first_coupon_date.year if b.first_coupon_date else 0 for b in bonds), dtype=np.int64, count=n)
-    fm = np.fromiter((b.first_coupon_date.month if b.first_coupon_date else 1 for b in bonds), dtype=np.int64, count=n)
-    fd = np.fromiter((b.first_coupon_date.day if b.first_coupon_date else 1 for b in bonds), dtype=np.int64, count=n)
+    arr = _extract_bond_arrays(bonds, settlements)
+    return price_batch_arrays(**arr, yields=yield_arr)
 
-    has_last = np.fromiter((b.last_coupon_date is not None for b in bonds), dtype=np.bool_, count=n)
-    ly = np.fromiter((b.last_coupon_date.year if b.last_coupon_date else 0 for b in bonds), dtype=np.int64, count=n)
-    lm = np.fromiter((b.last_coupon_date.month if b.last_coupon_date else 1 for b in bonds), dtype=np.int64, count=n)
-    ld = np.fromiter((b.last_coupon_date.day if b.last_coupon_date else 1 for b in bonds), dtype=np.int64, count=n)
 
-    eom_override = np.fromiter(
-        (-1 if b.end_of_month is None else (1 if b.end_of_month else 0) for b in bonds),
-        dtype=np.int8,
-        count=n,
+def yield_batch(
+    bonds: Sequence[Bond],
+    settlements: Sequence[Settlement],
+    prices: Sequence[float | Decimal] | NDArray[np.float64] | None = None,
+    *,
+    price_is_dirty: bool = False,
+    tol: float = 1e-12,
+    max_iter: int = 100,
+) -> NDArray[np.float64]:
+    """Vectorized float64 yield-from-price solver for Bond and Settlement sequences."""
+    n = len(bonds)
+    if n != len(settlements):
+        raise ValidationError(f"bonds ({n}) and settlements ({len(settlements)}) lengths must match")
+    if prices is not None and len(prices) != n:
+        raise ValidationError(f"prices ({len(prices)}) and bonds ({n}) lengths must match")
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+
+    if prices is None:
+        if price_is_dirty or any(s.clean_price is None for s in settlements):
+            raise ValidationError("prices must be provided when Settlement.clean_price is missing")
+        px_arr = np.fromiter((float(s.clean_price) for s in settlements), dtype=np.float64, count=n)  # type: ignore[arg-type]
+    else:
+        px_arr = np.asarray(prices, dtype=np.float64)
+
+    if not (np.all(np.isfinite(px_arr)) and np.all(px_arr > 0.0)):
+        raise ValidationError("All prices must be finite and > 0")
+
+    arr = _extract_bond_arrays(bonds, settlements)
+    cf_amounts, cf_times, cf_mask, freq_f, accrued = _prepare_cashflow_matrices(**arr)
+    target_dirty = px_arr if price_is_dirty else (px_arr + accrued)
+    return yield_batch_matrices(
+        cf_amounts, cf_times, cf_mask, target_dirty, freq_f, tol=tol, max_iter=max_iter
     )
 
-    return price_batch_arrays(
-        face=face,
-        coupon_rate=coupon_rate,
-        frequency=frequency,
-        conv_code=conv_code,
-        iy=iy,
-        im=im,
-        id_=id_,
-        my=my,
-        mm=mm,
-        md=md,
-        sy=sy,
-        sm=sm,
-        sd=sd,
-        yields=yield_arr,
-        has_first=has_first,
-        fy=fy,
-        fm=fm,
-        fd=fd,
-        has_last=has_last,
-        ly=ly,
-        lm=lm,
-        ld=ld,
-        eom_override=eom_override,
+
+def resolve_portfolio_yields(
+    bonds: Sequence[Bond],
+    settlements: Sequence[Settlement],
+) -> list[Settlement]:
+    """Ensure every Settlement has market_yield, solving from clean_price where omitted."""
+    missing_idx = [i for i, s in enumerate(settlements) if s.market_yield is None]
+    if not missing_idx:
+        return list(settlements)
+    for i in missing_idx:
+        if settlements[i].clean_price is None:
+            bid = bonds[i].bond_id or f"row {i + 1}"
+            raise ValidationError(f"{bid}: either market_yield or clean_price must be provided")
+
+    solved = yield_batch(
+        [bonds[i] for i in missing_idx],
+        [settlements[i] for i in missing_idx],
     )
+    resolved = list(settlements)
+    for pos, idx in enumerate(missing_idx):
+        resolved[idx] = Settlement(
+            settlement_date=settlements[idx].settlement_date,
+            market_yield=Decimal(str(solved[pos])),
+            clean_price=settlements[idx].clean_price,
+        )
+    return resolved
 
 
 def load_portfolio_csv(path: str) -> tuple[list[Bond], list[Settlement]]:
@@ -704,10 +929,19 @@ def load_portfolio_csv(path: str) -> tuple[list[Bond], list[Settlement]]:
     return bonds, settlements
 
 
-def format_pricing_table(bonds: Sequence[Bond], result: BatchPricingResult) -> str:
+def format_pricing_table(
+    bonds: Sequence[Bond],
+    result: BatchPricingResult,
+    settlements: Sequence[Settlement] | None = None,
+) -> str:
     """Format batch pricing results into an aligned text table (ROUND_HALF_EVEN at output boundary)."""
-    headers = ("bond_id", "clean_price", "dirty_price", "accrued", "mod_duration", "convexity")
-    rows: list[tuple[str, str, str, str, str, str]] = []
+    include_ytm = settlements is not None
+    headers = (
+        ("bond_id", "ytm", "clean_price", "dirty_price", "accrued", "mod_duration", "convexity")
+        if include_ytm
+        else ("bond_id", "clean_price", "dirty_price", "accrued", "mod_duration", "convexity")
+    )
+    rows: list[tuple[str, ...]] = []
     for i, b in enumerate(bonds):
         bid = b.bond_id or f"B{i + 1:03d}"
         clean = str(round_output(Decimal(str(result.clean_price[i])), 6))
@@ -715,7 +949,12 @@ def format_pricing_table(bonds: Sequence[Bond], result: BatchPricingResult) -> s
         accrued = str(round_output(Decimal(str(result.accrued_interest[i])), 6))
         dur = str(round_output(Decimal(str(result.modified_duration[i])), 6))
         conv = str(round_output(Decimal(str(result.convexity[i])), 6))
-        rows.append((bid, clean, dirty, accrued, dur, conv))
+        if include_ytm:
+            assert settlements is not None and settlements[i].market_yield is not None
+            ytm = str(round_output(settlements[i].market_yield, 6))
+            rows.append((bid, ytm, clean, dirty, accrued, dur, conv))
+        else:
+            rows.append((bid, clean, dirty, accrued, dur, conv))
 
     widths = [
         max(len(h), *(len(r[col]) for r in rows)) if rows else len(h)
