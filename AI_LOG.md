@@ -1,5 +1,5 @@
 # AI Assistance Audit Log
-Tools used: Antigravity (model: <fill in>), Claude (planning/review).
+Tools used: Antigravity (Gemini).
 
 Log every AI mistake the moment you notice it. SUBMISSION.md section 8 needs at least one.
 
